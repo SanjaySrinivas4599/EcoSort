@@ -95,7 +95,7 @@ export const CommunitySection: React.FC = () => {
                   <div className="rounded-2xl bg-[#07190c] border border-emerald-800/60 p-4">
                     <ScanLine className="w-5 h-5 text-lime-300" />
                     <p className="mt-2 text-3xl font-extrabold text-white tabular-nums">{stats!.scans.toLocaleString('en-IN')}</p>
-                    <p className="text-sm text-slate-300">items scanned</p>
+                    <p className="text-sm text-slate-300">identified by photo</p>
                   </div>
                 </div>
                 <h3 className="mt-6 text-sm font-bold text-slate-300 uppercase tracking-wider flex items-center gap-2">

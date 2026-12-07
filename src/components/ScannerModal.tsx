@@ -1,11 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Camera, ImageUp, X, Loader2, ScanLine, RefreshCw, ArrowRight, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { ImageUp, X, Loader2, ArrowRight, AlertTriangle, ShieldCheck, ImagePlus, RefreshCw } from 'lucide-react';
 import { WasteItem, categoryLabel } from '../data/wasteData';
 import { matchPredictions, ScanMatch } from '../utils/scanMapping';
 import { classifyImage, loadScanner } from '../utils/wasteScanner';
 
-interface ScannerModalProps {
+interface PhotoIdentifyModalProps {
   open: boolean;
   onClose: () => void;
   onSelectItem: (item: WasteItem) => void;
@@ -21,60 +21,25 @@ const BIN_STYLE: Record<string, string> = {
   Hazardous: 'bg-red-600 text-white',
 };
 
-export const ScannerModal: React.FC<ScannerModalProps> = ({ open, onClose, onSelectItem }) => {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+/** Identify an item from a photo (upload, or take one with the phone's camera app). */
+export const ScannerModal: React.FC<PhotoIdentifyModalProps> = ({ open, onClose, onSelectItem }) => {
   const fileRef = useRef<HTMLInputElement>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-
-  const [cameraOn, setCameraOn] = useState(false);
-  const [cameraError, setCameraError] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState<string | null>(null);
+  const [photo, setPhoto] = useState<string | null>(null);
   const [status, setStatus] = useState<Status>('idle');
   const [matches, setMatches] = useState<ScanMatch[]>([]);
 
-  const stopCamera = useCallback(() => {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    setCameraOn(false);
-  }, []);
-
-  const startCamera = useCallback(async () => {
-    setCameraError(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Live camera isn’t available here. Use “Upload photo” instead.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => undefined);
-      }
-      setCameraOn(true);
-    } catch {
-      setCameraError('Camera access was blocked or isn’t available. Use “Upload photo” instead.');
-    }
-  }, []);
-
-  // Open: start camera + warm up the model. Close: stop everything.
   useEffect(() => {
     if (!open) return;
-    setSnapshot(null);
+    setPhoto(null);
     setMatches([]);
     setStatus('idle');
-    startCamera();
-    loadScanner().catch(() => undefined);
+    loadScanner().catch(() => undefined); // warm up the model in the background
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      stopCamera();
-    };
-  }, [open, startCamera, stopCamera, onClose]);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
-  const analyse = async (el: HTMLImageElement | HTMLCanvasElement) => {
+  const analyse = async (img: HTMLImageElement) => {
     setMatches([]);
     setStatus('loading-model');
     try {
@@ -85,8 +50,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ open, onClose, onSel
     }
     setStatus('analysing');
     try {
-      const preds = await classifyImage(el);
-      const found = matchPredictions(preds);
+      const found = matchPredictions(await classifyImage(img));
       setMatches(found);
       setStatus(found.length > 0 ? 'done' : 'no-match');
     } catch {
@@ -94,47 +58,27 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ open, onClose, onSel
     }
   };
 
-  const captureFrame = () => {
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    if (!video || !canvas || !video.videoWidth) return;
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext('2d')?.drawImage(video, 0, 0);
-    setSnapshot(canvas.toDataURL('image/jpeg', 0.9));
-    stopCamera();
-    analyse(canvas);
-  };
-
   const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    stopCamera();
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
-      setSnapshot(url);
+      setPhoto(url);
       analyse(img);
     };
+    img.onerror = () => setStatus('no-match');
     img.src = url;
   };
 
-  const retake = () => {
-    setSnapshot(null);
-    setMatches([]);
-    setStatus('idle');
-    startCamera();
-  };
-
   const choose = (item: WasteItem) => {
-    stopCamera();
     onClose();
     onSelectItem(item);
   };
 
   const best = matches[0];
-  const unsure = best && best.confidence < 0.3;
+  const unsure = best && best.categoryConfidence < 0.35;
   const busy = status === 'loading-model' || status === 'analysing';
 
   return (
@@ -148,7 +92,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ open, onClose, onSel
           onClick={onClose}
           role="dialog"
           aria-modal="true"
-          aria-label="Scan a waste item"
+          aria-label="Identify an item from a photo"
         >
           <motion.div
             initial={{ y: 40, opacity: 0 }}
@@ -158,76 +102,60 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ open, onClose, onSel
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-lg max-h-[95vh] overflow-y-auto bg-[#0b2413] border border-emerald-700/60 rounded-t-3xl sm:rounded-3xl shadow-2xl"
           >
-            {/* Header */}
             <div className="flex items-center justify-between px-5 pt-5 pb-3">
               <div>
                 <h2 className="text-lg font-extrabold text-white flex items-center gap-2">
-                  <ScanLine className="w-5 h-5 text-lime-300" /> Waste Scanner
+                  <ImagePlus className="w-5 h-5 text-lime-300" /> Identify by photo
                 </h2>
-                <p className="text-xs text-slate-400">Point at one item. We’ll tell you which bin it goes in.</p>
+                <p className="text-xs text-slate-400">Add a photo of one item. We’ll tell you which bin it goes in.</p>
               </div>
-              <button type="button" onClick={onClose} aria-label="Close scanner" className="w-10 h-10 rounded-xl bg-emerald-950 hover:bg-emerald-900 flex items-center justify-center">
+              <button type="button" onClick={onClose} aria-label="Close" className="w-10 h-10 rounded-xl bg-emerald-950 hover:bg-emerald-900 flex items-center justify-center">
                 <X className="w-5 h-5 text-slate-200" />
               </button>
             </div>
 
-            {/* Viewfinder */}
-            <div className="mx-5 relative aspect-[4/3] rounded-2xl overflow-hidden bg-black border border-emerald-800/70">
-              {/* The video stays mounted so the camera can restart instantly after "Scan another" */}
-              <video ref={videoRef} playsInline muted className={`w-full h-full object-cover ${cameraOn && !snapshot ? '' : 'hidden'}`} />
-              {snapshot && <img src={snapshot} alt="Item being scanned" className="absolute inset-0 w-full h-full object-cover" />}
-              {!snapshot && !cameraOn && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-6 gap-3">
-                  <Camera className="w-10 h-10 text-emerald-500/70" />
-                  <p className="text-sm text-slate-300">{cameraError ?? 'Starting camera…'}</p>
-                </div>
-              )}
-              {/* Corner guides */}
-              {!snapshot && cameraOn && (
-                <div className="pointer-events-none absolute inset-6 border-2 border-lime-300/70 rounded-2xl">
-                  <motion.div
-                    className="absolute left-0 right-0 h-0.5 bg-lime-300 shadow-[0_0_12px_rgba(190,242,100,0.9)]"
-                    animate={{ top: ['5%', '95%', '5%'] }}
-                    transition={{ duration: 2.6, repeat: Infinity, ease: 'easeInOut' }}
-                  />
-                </div>
+            {/* Photo area: click or tap to choose a photo */}
+            <button
+              type="button"
+              onClick={() => !busy && fileRef.current?.click()}
+              className="mx-5 w-[calc(100%-2.5rem)] relative aspect-[4/3] rounded-2xl overflow-hidden bg-[#07190c] border-2 border-dashed border-emerald-700/70 hover:border-lime-400/80 transition-colors flex items-center justify-center"
+            >
+              {photo ? (
+                <img src={photo} alt="Your item" className="absolute inset-0 w-full h-full object-contain bg-black" />
+              ) : (
+                <span className="flex flex-col items-center gap-3 px-6 text-center">
+                  <ImageUp className="w-10 h-10 text-lime-300" />
+                  <span className="text-base font-bold text-white">Choose or take a photo</span>
+                  <span className="text-xs text-slate-400">On a phone you can use the camera or your gallery</span>
+                </span>
               )}
               {busy && (
-                <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center gap-2 text-center px-6">
+                <span className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center gap-2 text-center px-6">
                   <Loader2 className="w-8 h-8 text-lime-300 animate-spin" />
-                  <p className="text-sm font-semibold text-white">
-                    {status === 'loading-model' ? 'Loading the scanner…' : 'Identifying item…'}
-                  </p>
-                  {status === 'loading-model' && <p className="text-xs text-slate-300">First scan downloads the recognition model once (about 14 MB).</p>}
-                </div>
+                  <span className="text-sm font-semibold text-white">{status === 'loading-model' ? 'Loading the recogniser…' : 'Identifying item…'}</span>
+                  {status === 'loading-model' && <span className="text-xs text-slate-300">First time only: downloads about 14 MB.</span>}
+                </span>
               )}
-              <canvas ref={canvasRef} className="hidden" />
-            </div>
+            </button>
+            <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={onFile} />
 
-            {/* Controls */}
-            <div className="px-5 pt-4 flex gap-2">
-              {snapshot ? (
-                <button type="button" onClick={retake} disabled={busy} className="flex-1 inline-flex items-center justify-center gap-2 h-12 rounded-xl bg-emerald-950 border border-emerald-700/70 text-white font-bold hover:bg-emerald-900 disabled:opacity-50">
-                  <RefreshCw className="w-4 h-4" /> Scan another
-                </button>
-              ) : (
-                <button type="button" onClick={captureFrame} disabled={!cameraOn || busy} className="flex-1 inline-flex items-center justify-center gap-2 h-12 rounded-xl bg-lime-400 hover:bg-lime-300 text-[#06150a] font-extrabold disabled:opacity-40 disabled:cursor-not-allowed">
-                  <ScanLine className="w-5 h-5" /> Scan
-                </button>
-              )}
-              <button type="button" onClick={() => fileRef.current?.click()} disabled={busy} className="inline-flex items-center justify-center gap-2 h-12 px-4 rounded-xl bg-[#07190c] border border-emerald-700/70 text-slate-100 font-semibold hover:border-emerald-500 disabled:opacity-50">
-                <ImageUp className="w-4 h-4" /> Upload photo
+            <div className="px-5 pt-4">
+              <button
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                disabled={busy}
+                className="w-full inline-flex items-center justify-center gap-2 h-12 rounded-xl bg-lime-400 hover:bg-lime-300 text-[#06150a] font-extrabold disabled:opacity-50"
+              >
+                {photo ? <RefreshCw className="w-4 h-4" /> : <ImageUp className="w-5 h-5" />} {photo ? 'Try another photo' : 'Choose photo'}
               </button>
-              <input ref={fileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={onFile} />
             </div>
 
-            {/* Results */}
             <div className="px-5 pt-4 pb-5">
               {status === 'done' && best && (
                 <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="space-y-3">
                   {unsure && (
                     <p className="text-xs text-amber-200 bg-amber-950/50 border border-amber-800/60 rounded-xl px-3 py-2">
-                      Not fully sure about this one. Check it’s right before you sort it.
+                      Not fully sure about this one. Check the alternatives below, or type the item name in the search box.
                     </p>
                   )}
                   <div className="rounded-2xl bg-[#07190c] border border-lime-600/60 p-4">
@@ -235,7 +163,7 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ open, onClose, onSel
                       <span className="text-4xl">{best.item.icon}</span>
                       <div className="min-w-0 flex-1">
                         <p className="text-lg font-extrabold text-white leading-tight">{best.item.name}</p>
-                        <p className="text-xs text-slate-400">Seen as “{best.seenAs}” · {Math.round(best.confidence * 100)}% match</p>
+                        <p className="text-xs text-slate-400">Seen as “{best.seenAs}” · {Math.round(best.categoryConfidence * 100)}% sure of the bin</p>
                       </div>
                     </div>
                     <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -264,24 +192,21 @@ export const ScannerModal: React.FC<ScannerModalProps> = ({ open, onClose, onSel
 
               {status === 'no-match' && (
                 <p className="text-sm text-slate-200 bg-[#07190c] border border-emerald-800/70 rounded-xl px-4 py-3">
-                  Couldn’t recognise this item. Try again closer, with one item on a plain background, or close this and type the name in the search box.
+                  Couldn’t recognise this item. Try a clearer photo of just the item, or close this and type its name in the search box.
                 </p>
               )}
 
               {status === 'model-error' && (
                 <p className="text-sm text-rose-100 bg-rose-950/50 border border-rose-800/60 rounded-xl px-4 py-3 flex gap-2">
                   <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-300" />
-                  <span>
-                    The recognition model couldn’t load. It needs an internet connection the first time, and some embedded previews block the
-                    download. Open the site in a normal browser tab, or type the item name in the search box.
-                  </span>
+                  <span>The recogniser couldn’t load. It needs an internet connection the first time. You can still type the item name in the search box.</span>
                 </p>
               )}
 
               {(status === 'idle' || busy) && (
                 <ul className="text-xs text-slate-400 space-y-1">
-                  <li>• One item at a time, filling most of the frame</li>
-                  <li>• Good light, plain background works best</li>
+                  <li>• One item per photo, filling most of the picture</li>
+                  <li>• Good light and a plain background work best</li>
                 </ul>
               )}
 

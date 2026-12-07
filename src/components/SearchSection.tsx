@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Search, X, ChevronRight, History, ScanLine } from 'lucide-react';
+import { Search, X, ChevronRight, History, ImageUp } from 'lucide-react';
 import { WasteItem, categoryLabel } from '../data/wasteData';
 import { searchWasteItems, CategoryFilterType } from '../utils/searchEngine';
 
@@ -14,7 +14,7 @@ interface SearchSectionProps {
   onClearRecent: () => void;
   /** 'hero' = compact, no card, sits inside the hero section. */
   variant?: 'card' | 'hero';
-  /** Opens the camera scanner; shows a Scan button in the search bar when given. */
+  /** Opens photo recognition; shows a Photo button in the search bar when given. */
   onOpenScanner?: () => void;
 }
 
@@ -166,9 +166,9 @@ export const SearchSection: React.FC<SearchSectionProps> = ({
                 type="button"
                 onClick={onOpenScanner}
                 className="absolute inset-y-2 right-2 inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-[#06150a] text-sm font-extrabold shadow-[0_0_18px_rgba(190,242,100,0.35)] transition-colors cursor-pointer"
-                aria-label="Scan an item with your camera"
+                aria-label="Identify an item from a photo"
               >
-                <ScanLine className="w-4 h-4" /> Scan
+                <ImageUp className="w-4 h-4" /> Photo
               </button>
             )}
           </div>
