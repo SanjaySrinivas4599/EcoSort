@@ -8,14 +8,14 @@ import { wasteData, WasteItem, WasteCategory } from '../data/wasteData';
  * against all of them, so any item in the category list can be recognised, not just a fixed set
  * of general object classes.
  *
- * - Runs in the browser (WebGPU when available, otherwise WebAssembly). Photos are never uploaded.
+ * - Runs in the browser (WebAssembly). Photos are never uploaded.
  * - First use downloads the model once (~90 MB) from Hugging Face; the browser keeps it afterwards.
  * - The item descriptions are turned into numbers ("embeddings") once and saved in the browser,
  *   so later photos are matched in a second or two.
  */
 
 const MODEL_ID = 'Xenova/mobileclip_s0';
-const TEXT_CACHE_KEY = `ecosort-clip-text-v2-${wasteData.length}`;
+const TEXT_CACHE_KEY = `ecosort-clip-text-v3-${wasteData.length}`;
 
 export interface ItemMatch {
   item: WasteItem;
@@ -72,15 +72,24 @@ async function load(): Promise<Recogniser> {
   const tf = await import('@huggingface/transformers');
   const { AutoTokenizer, CLIPTextModelWithProjection, AutoProcessor, CLIPVisionModelWithProjection, RawImage } = tf;
 
-  const device = (navigator as Navigator & { gpu?: unknown }).gpu ? 'webgpu' : 'wasm';
-  const opts = (dtype: string) => ({ device, dtype }) as Record<string, unknown>;
-  const fallback = (dtype: string) => ({ device: 'wasm', dtype }) as Record<string, unknown>;
+  // WebAssembly (CPU) everywhere: WebGPU gave wrong numbers for this model in testing.
+  const opts = (dtype: string) => ({ device: 'wasm', dtype }) as Record<string, unknown>;
+  const fallback = opts;
 
   const processor = await AutoProcessor.from_pretrained(MODEL_ID);
   // The vision model is sensitive to quantisation, so it stays full precision.
   const vision = await CLIPVisionModelWithProjection.from_pretrained(MODEL_ID, opts('fp32')).catch(() =>
     CLIPVisionModelWithProjection.from_pretrained(MODEL_ID, fallback('fp32')),
   );
+
+  // Remove item data saved by older versions
+  try {
+    Object.keys(localStorage)
+      .filter((k) => k.startsWith('ecosort-clip-text-') && k !== TEXT_CACHE_KEY)
+      .forEach((k) => localStorage.removeItem(k));
+  } catch {
+    /* ignore */
+  }
 
   // ---- Item embeddings: from the browser's cache, or computed once
   let itemEmbeddings: Embeddings | null = null;
