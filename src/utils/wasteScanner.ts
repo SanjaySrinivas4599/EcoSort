@@ -4,17 +4,16 @@ import { wasteData, WasteItem, WasteCategory } from '../data/wasteData';
  * Photo recognition across ALL EcoSort items, on-device.
  *
  * Uses MobileCLIP-S0 (Apple, via Transformers.js), a model that compares a photo with text.
- * Every one of the items in wasteData is described as "a photo of <item name>"; the photo is matched
- * against all of them, so any item in the category list can be recognised, not just a fixed set
- * of general object classes.
+ * Every item in wasteData is described as "a photo of <item name>"; the photo is matched against
+ * all of them, so any item in the category list can be recognised.
  *
+ * - The model runs in a background worker (recogniser.worker.ts) so the page never freezes.
  * - Runs in the browser (WebAssembly). Photos are never uploaded.
  * - First use downloads the model once (~90 MB) from Hugging Face; the browser keeps it afterwards.
- * - The item descriptions are turned into numbers ("embeddings") once and saved in the browser,
- *   so later photos are matched in a second or two.
+ * - The item descriptions are turned into numbers ("embeddings") once and saved in this browser,
+ *   so later photos are matched in a few seconds.
  */
 
-const MODEL_ID = 'Xenova/mobileclip_s0';
 const TEXT_CACHE_KEY = `ecosort-clip-text-v3-${wasteData.length}`;
 
 export interface ItemMatch {
@@ -27,124 +26,99 @@ export interface ItemMatch {
 
 export type LoadStage = 'downloading' | 'preparing-items' | 'ready';
 
-type Embeddings = Float32Array[];
-interface Recogniser {
-  imageEmbedding: (url: string) => Promise<Float32Array>;
-  itemEmbeddings: Embeddings;
-}
-
-let recogniserPromise: Promise<Recogniser> | null = null;
 let stageListener: ((s: LoadStage, progress?: number) => void) | null = null;
-
 export function onLoadStage(fn: ((s: LoadStage, progress?: number) => void) | null) {
   stageListener = fn;
 }
 
-function normalise(v: Float32Array): Float32Array {
-  let n = 0;
-  for (let i = 0; i < v.length; i++) n += v[i] * v[i];
-  n = Math.sqrt(n) || 1;
-  const out = new Float32Array(v.length);
-  for (let i = 0; i < v.length; i++) out[i] = v[i] / n;
-  return out;
-}
-
-function toBase64(arr: Float32Array): string {
-  const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s);
-}
-function fromBase64(b64: string): Float32Array {
-  const s = atob(b64);
-  const bytes = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
-  return new Float32Array(bytes.buffer);
-}
-
 /** Text used for each item. Names like "Banana Peel" or "AA Battery" read naturally after "a photo of". */
-function promptFor(item: WasteItem): string {
-  return `a photo of ${item.name.toLowerCase()}`;
+const prompts = wasteData.map((item) => `a photo of ${item.name.toLowerCase()}`);
+
+// ---- cache helpers (item embeddings saved in this browser)
+function saveEmbeddings(flat: Float32Array) {
+  try {
+    const bytes = new Uint8Array(flat.buffer, flat.byteOffset, flat.byteLength);
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    localStorage.setItem(TEXT_CACHE_KEY, btoa(s));
+  } catch {
+    /* storage full or blocked: recompute next time */
+  }
 }
-
-async function load(): Promise<Recogniser> {
-  stageListener?.('downloading');
-  const tf = await import('@huggingface/transformers');
-  const { AutoTokenizer, CLIPTextModelWithProjection, AutoProcessor, CLIPVisionModelWithProjection, RawImage } = tf;
-
-  // WebAssembly (CPU) everywhere: WebGPU gave wrong numbers for this model in testing.
-  const opts = (dtype: string) => ({ device: 'wasm', dtype }) as Record<string, unknown>;
-  const fallback = opts;
-
-  const processor = await AutoProcessor.from_pretrained(MODEL_ID);
-  // The vision model is sensitive to quantisation, so it stays full precision.
-  const vision = await CLIPVisionModelWithProjection.from_pretrained(MODEL_ID, opts('fp32')).catch(() =>
-    CLIPVisionModelWithProjection.from_pretrained(MODEL_ID, fallback('fp32')),
-  );
-
-  // Remove item data saved by older versions
+function loadEmbeddings(): Float32Array | undefined {
   try {
     Object.keys(localStorage)
       .filter((k) => k.startsWith('ecosort-clip-text-') && k !== TEXT_CACHE_KEY)
       .forEach((k) => localStorage.removeItem(k));
+    const b64 = localStorage.getItem(TEXT_CACHE_KEY);
+    if (!b64) return undefined;
+    const s = atob(b64);
+    const bytes = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+    return new Float32Array(bytes.buffer);
   } catch {
-    /* ignore */
+    return undefined;
   }
+}
 
-  // ---- Item embeddings: from the browser's cache, or computed once
-  let itemEmbeddings: Embeddings | null = null;
-  try {
-    const cached = localStorage.getItem(TEXT_CACHE_KEY);
-    if (cached) {
-      const all = fromBase64(cached);
-      const dim = all.length / wasteData.length;
-      if (Number.isInteger(dim)) itemEmbeddings = wasteData.map((_, i) => all.slice(i * dim, (i + 1) * dim));
-    }
-  } catch {
-    itemEmbeddings = null;
-  }
+// ---- worker plumbing
+interface Recogniser {
+  embedImage: (urls: string[]) => Promise<Float32Array>;
+  items: Float32Array; // flat, normalised, wasteData.length × dim
+  dim: number;
+}
 
-  if (!itemEmbeddings) {
-    stageListener?.('preparing-items', 0);
-    const tokenizer = await AutoTokenizer.from_pretrained(MODEL_ID);
-    const text = await CLIPTextModelWithProjection.from_pretrained(MODEL_ID, opts('q8')).catch(() =>
-      CLIPTextModelWithProjection.from_pretrained(MODEL_ID, fallback('fp32')),
-    );
-    const prompts = wasteData.map(promptFor);
-    const out: Embeddings = [];
-    const BATCH = 32;
-    for (let i = 0; i < prompts.length; i += BATCH) {
-      const inputs = tokenizer(prompts.slice(i, i + BATCH), { padding: 'max_length', truncation: true });
-      const { text_embeds } = await text(inputs);
-      const [rows, dim] = text_embeds.dims as number[];
-      const data = text_embeds.data as Float32Array;
-      for (let r = 0; r < rows; r++) out.push(normalise(data.slice(r * dim, (r + 1) * dim)));
-      stageListener?.('preparing-items', Math.min(1, (i + BATCH) / prompts.length));
-    }
-    itemEmbeddings = out;
-    try {
-      const flat = new Float32Array(out.length * out[0].length);
-      out.forEach((e, i) => flat.set(e, i * e.length));
-      localStorage.setItem(TEXT_CACHE_KEY, toBase64(flat));
-    } catch {
-      /* storage full or blocked: recompute next time */
-    }
-  }
+let recogniserPromise: Promise<Recogniser> | null = null;
 
-  const imageEmbedding = async (url: string) => {
-    const image = await RawImage.fromURL(url);
-    const inputs = await processor(image);
-    const { image_embeds } = await vision(inputs);
-    return normalise(image_embeds.data as Float32Array);
-  };
+function startWorker(): Promise<Recogniser> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./recogniser.worker.ts', import.meta.url), { type: 'module' });
+    const pending = new Map<number, { ok: (e: Float32Array) => void; fail: (e: Error) => void }>();
+    let nextId = 1;
+    const cached = loadEmbeddings();
+    let items: Float32Array | undefined = cached;
 
-  stageListener?.('ready');
-  return { imageEmbedding, itemEmbeddings };
+    const embedImage = (urls: string[]) =>
+      new Promise<Float32Array>((ok, fail) => {
+        const id = nextId++;
+        pending.set(id, { ok, fail });
+        worker.postMessage({ type: 'embed-image', id, urls });
+      });
+
+    worker.onmessage = (ev: MessageEvent) => {
+      const m = ev.data;
+      if (m.type === 'stage') stageListener?.(m.stage, m.progress);
+      else if (m.type === 'ready') {
+        if (m.itemEmbeddings) {
+          items = m.itemEmbeddings as Float32Array;
+          saveEmbeddings(items);
+        }
+        stageListener?.('ready');
+        resolve({ embedImage, items: items!, dim: m.dim });
+      } else if (m.type === 'image') {
+        pending.get(m.id)?.ok(m.embedding);
+        pending.delete(m.id);
+      } else if (m.type === 'error') {
+        if (m.id && pending.has(m.id)) {
+          pending.get(m.id)!.fail(new Error(m.message));
+          pending.delete(m.id);
+        } else {
+          worker.terminate();
+          reject(new Error(m.message));
+        }
+      }
+    };
+    worker.onerror = (e) => {
+      worker.terminate();
+      reject(new Error(e.message || 'Recogniser failed to start'));
+    };
+    worker.postMessage({ type: 'init', prompts, cached });
+  });
 }
 
 export function loadScanner(): Promise<Recogniser> {
   if (!recogniserPromise) {
-    recogniserPromise = load();
+    recogniserPromise = startWorker();
     recogniserPromise.catch(() => {
       recogniserPromise = null; // allow a retry (e.g. came back online)
     });
@@ -170,17 +144,18 @@ function paddedSquare(img: HTMLImageElement): string {
 /** Recognise the item in a photo. Returns all items ranked, best first. */
 export async function identifyImage(img: HTMLImageElement): Promise<ItemMatch[]> {
   const r = await loadScanner();
-  // Two views: the model's own centre crop, and the whole photo padded to a square. Averaged for stability.
-  const a = await r.imageEmbedding(img.src);
-  const b = await r.imageEmbedding(paddedSquare(img));
-  const emb = normalise(a.map((v, i) => v + b[i]));
+  // Two views, averaged: the model's own centre crop, and the whole photo padded to a square.
+  const emb = await r.embedImage([img.src, paddedSquare(img)]);
 
   const LOGIT_SCALE = 100;
-  const logits = r.itemEmbeddings.map((t) => {
+  const n = wasteData.length;
+  const logits = new Array<number>(n);
+  for (let k = 0; k < n; k++) {
     let d = 0;
-    for (let i = 0; i < t.length; i++) d += t[i] * emb[i];
-    return d * LOGIT_SCALE;
-  });
+    const off = k * r.dim;
+    for (let i = 0; i < r.dim; i++) d += r.items[off + i] * emb[i];
+    logits[k] = d * LOGIT_SCALE;
+  }
   const max = Math.max(...logits);
   const exps = logits.map((l) => Math.exp(l - max));
   const sum = exps.reduce((x, y) => x + y, 0);
