@@ -73,6 +73,8 @@ export default defineConfig({
       },
     }),
   ],
+  // The photo recogniser runs in a module worker that loads Transformers.js
+  worker: { format: 'es' },
   server: {
     port: 3000,
     open: false,
