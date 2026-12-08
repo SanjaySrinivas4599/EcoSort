@@ -1,9 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ImageUp, X, Loader2, ArrowRight, AlertTriangle, ShieldCheck, ImagePlus, RefreshCw } from 'lucide-react';
-import { WasteItem, categoryLabel } from '../data/wasteData';
-import { matchPredictions, ScanMatch } from '../utils/scanMapping';
-import { classifyImage, loadScanner } from '../utils/wasteScanner';
+import { WasteItem, categoryLabel, wasteData } from '../data/wasteData';
+import { identifyImage, loadScanner, onLoadStage, ItemMatch, LoadStage } from '../utils/wasteScanner';
 
 interface PhotoIdentifyModalProps {
   open: boolean;
@@ -12,6 +11,9 @@ interface PhotoIdentifyModalProps {
 }
 
 type Status = 'idle' | 'loading-model' | 'analysing' | 'done' | 'no-match' | 'model-error';
+
+/** Below this probability for the best item, the photo is reported as not recognised. */
+const MIN_CONFIDENCE = 0.06;
 
 const BIN_STYLE: Record<string, string> = {
   Wet: 'bg-emerald-600 text-white',
@@ -26,7 +28,13 @@ export const ScannerModal: React.FC<PhotoIdentifyModalProps> = ({ open, onClose,
   const fileRef = useRef<HTMLInputElement>(null);
   const [photo, setPhoto] = useState<string | null>(null);
   const [status, setStatus] = useState<Status>('idle');
-  const [matches, setMatches] = useState<ScanMatch[]>([]);
+  const [matches, setMatches] = useState<ItemMatch[]>([]);
+  const [stage, setStage] = useState<{ s: LoadStage; p?: number }>({ s: 'downloading' });
+
+  useEffect(() => {
+    onLoadStage((s, p) => setStage({ s, p }));
+    return () => onLoadStage(null);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -50,9 +58,15 @@ export const ScannerModal: React.FC<PhotoIdentifyModalProps> = ({ open, onClose,
     }
     setStatus('analysing');
     try {
-      const found = matchPredictions(await classifyImage(img));
-      setMatches(found);
-      setStatus(found.length > 0 ? 'done' : 'no-match');
+      const ranked = await identifyImage(img);
+      // Very flat result = the photo doesn't look like any item we know
+      if (ranked[0].confidence < MIN_CONFIDENCE) {
+        setMatches([]);
+        setStatus('no-match');
+      } else {
+        setMatches(ranked.slice(0, 4).filter((m, i) => i === 0 || m.confidence >= 0.03));
+        setStatus('done');
+      }
     } catch {
       setStatus('model-error');
     }
@@ -78,7 +92,7 @@ export const ScannerModal: React.FC<PhotoIdentifyModalProps> = ({ open, onClose,
   };
 
   const best = matches[0];
-  const unsure = best && best.categoryConfidence < 0.35;
+  const unsure = best && best.confidence < 0.3;
   const busy = status === 'loading-model' || status === 'analysing';
 
   return (
@@ -132,8 +146,13 @@ export const ScannerModal: React.FC<PhotoIdentifyModalProps> = ({ open, onClose,
               {busy && (
                 <span className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center gap-2 text-center px-6">
                   <Loader2 className="w-8 h-8 text-lime-300 animate-spin" />
-                  <span className="text-sm font-semibold text-white">{status === 'loading-model' ? 'Loading the recogniser…' : 'Identifying item…'}</span>
-                  {status === 'loading-model' && <span className="text-xs text-slate-300">First time only: downloads about 14 MB.</span>}
+                  <span className="text-sm font-semibold text-white">{status === 'analysing'
+                      ? 'Identifying item…'
+                      : stage.s === 'preparing-items'
+                        ? `Learning all ${wasteData.length} items… ${Math.round((stage.p ?? 0) * 100)}%`
+                        : 'Loading the recogniser…'}
+                  </span>
+                  {status === 'loading-model' && <span className="text-xs text-slate-300">First time only: downloads about 90 MB, then works much faster.</span>}
                 </span>
               )}
             </button>
@@ -163,7 +182,7 @@ export const ScannerModal: React.FC<PhotoIdentifyModalProps> = ({ open, onClose,
                       <span className="text-4xl">{best.item.icon}</span>
                       <div className="min-w-0 flex-1">
                         <p className="text-lg font-extrabold text-white leading-tight">{best.item.name}</p>
-                        <p className="text-xs text-slate-400">Seen as “{best.seenAs}” · {Math.round(best.categoryConfidence * 100)}% sure of the bin</p>
+                        <p className="text-xs text-slate-400">{Math.round(best.confidence * 100)}% match · {Math.round(best.categoryConfidence * 100)}% sure of the bin</p>
                       </div>
                     </div>
                     <div className="mt-3 flex flex-wrap items-center gap-2">
