@@ -44,12 +44,18 @@ export default defineConfig({
         navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
           {
-            // Scanner model: downloaded once on first scan, then reused offline.
+            // Photo recogniser engine (large .wasm), cached after first use
+            urlPattern: ({ url }) => url.pathname.endsWith('.wasm'),
+            handler: 'CacheFirst',
+            options: { cacheName: 'recogniser-wasm', expiration: { maxEntries: 4 } },
+          },
+          {
+            // Photo recogniser runtime (onnxruntime-web .wasm from jsDelivr); the model itself is cached by Transformers.js.
             urlPattern: ({ url }) =>
-              ['tfhub.dev', 'www.kaggle.com', 'storage.googleapis.com'].includes(url.hostname),
+              url.hostname === 'cdn.jsdelivr.net',
             handler: 'CacheFirst',
             options: {
-              cacheName: 'scanner-model',
+              cacheName: 'recogniser-runtime',
               expiration: { maxEntries: 40, maxAgeSeconds: 60 * 60 * 24 * 365 },
               cacheableResponse: { statuses: [0, 200] },
             },

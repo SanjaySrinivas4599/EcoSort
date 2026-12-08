@@ -9,9 +9,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@huggingface/transformers": "^3.8.1",
     "@netlify/blobs": "^8.2.0",
-    "@tensorflow-models/mobilenet": "^2.1.1",
-    "@tensorflow/tfjs": "^4.22.0",
     "framer-motion": "^13.3.0",
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",
